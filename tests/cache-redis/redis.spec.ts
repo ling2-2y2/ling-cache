@@ -4,15 +4,26 @@
  * `DSH_REDIS_URL` (e.g. `redis://:password@192.168.74.129:6379/15` — use a
  * dedicated db) to run; without it they are skipped because no Redis server
  * ships with the repository. Keys are namespaced per test and cleaned up.
- * Covers TS-CA-001/002/003/004/006/008 on the Redis provider.
+ * Covers TS-CA-001/002/003/004/006/008/009 on the Redis provider.
  * @module @ling2/ling-cache/tests/cache-redis/redis
  */
 
 import { Context, type Fiber } from '@ling2/ling-coris'
+import Redis from 'ioredis'
 import { beforeEach, describe, expect, it } from 'vitest'
 import Cache, { type CacheStore } from '../../src/index.ts'
 import { apply, Config, DEFAULT_CONNECT_TIMEOUT_MS, type Config as ConfigType } from '../../src/cache-redis/index.ts'
-import type { RedisCacheStore } from '../../src/cache-redis/store.ts'
+import { redisReconnectDelayMs, type RedisCacheStore } from '../../src/cache-redis/store.ts'
+
+describe('cache-redis reconnect backoff (断连自愈回归钉)', () => {
+  it('TS-CA-009u: 断线重连退避=首拍 1s、逐次翻倍、封顶 30s', () => {
+    expect(redisReconnectDelayMs(1)).toBe(1_000)
+    expect(redisReconnectDelayMs(2)).toBe(2_000)
+    expect(redisReconnectDelayMs(3)).toBe(4_000)
+    expect(redisReconnectDelayMs(6)).toBe(30_000)
+    expect(redisReconnectDelayMs(50)).toBe(30_000)
+  })
+})
 
 const url = process.env.DSH_REDIS_URL
 const hasServer = typeof url === 'string' && url.length > 0
@@ -181,4 +192,30 @@ describe.skipIf(!hasServer)('cache-redis (requires DSH_REDIS_URL)', () => {
     expect(() => ctx.cache.store.get('recycled')).toThrow(/'recycled' is not registered \(registered: none\)/)
     expect(await waitStatus(store as RedisCacheStore, 'end')).toBe('end')
   })
+
+  // TS-CA-009（缺陷回归钉）：旧缺陷=retryStrategy 返回 null 断线永不重连，连接一死
+  // store 永死、kb 清理轮询每秒刷 "Connection is closed."。本例用服务端 CLIENT KILL
+  // 掐断 store 自己的连接（只杀本用例开的连接，不伤共享实例），断后命令必须
+  // 经自动重连自愈恢复，而非永久抛错。
+  it('TS-CA-009: 连接被服务端掐断后自动重连自愈，命令恢复可用', async () => {
+    const { fiber, store } = await mount('probe')
+    const killer = new Redis({ ...parseConnection(), lazyConnect: true })
+    try {
+      await store.set(`${ns}:alive`, 'v1', 60)
+      const raw = (store as RedisCacheStore).rawConnection()
+      const selfId = Number(await raw.client('ID'))
+      expect(Number.isSafeInteger(selfId) && selfId > 0).toBe(true)
+      await killer.connect()
+      // 服务端掐链（模拟 redis 重启/网络断链）；此后 store 必须靠退避重连自愈
+      await killer.client('KILL', 'ID', String(selfId))
+      // 退避首拍 1s，留足窗口等回到 ready
+      expect(await waitStatus(store as RedisCacheStore, 'ready', 10_000)).toBe('ready')
+      await store.set(`${ns}:alive`, 'v2', 60)
+      expect(await store.get(`${ns}:alive`)).toBe('v2')
+    } finally {
+      await store.delPrefix(ns)
+      killer.disconnect()
+      await fiber.dispose()
+    }
+  }, 30_000)
 })

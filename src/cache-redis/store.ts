@@ -1,11 +1,15 @@
 /**
  * Redis implementation of the {@link CacheStore} facade: one ioredis client
  * per provider row, JSON values via the hub codec, TTL/prefix/incrBy mapped
- * onto native commands (SET EX, SCAN+DEL, INCRBY[+EXPIRE], TTL). The client
- * is created with internal retries disabled; transient handshake failures
- * are retried a bounded number of times here instead (a booting host
- * compiles many plugin entries while the first Redis connection is
- * established, and that load can starve the handshake).
+ * onto native commands (SET EX, SCAN+DEL, INCRBY[+EXPIRE], TTL).
+ *
+ * 连接韧性（裁定 2026-12-11：断线必须自动重连，禁止一断永死）——
+ * ①握手期：本文件自带两枚有界重试（ETIMEDOUT/ECONNRESET 间隔 1s/5s），
+ * 覆盖「宿主启动编译风暴挤饿握手」场景，其余错误首拍即 fail loud；
+ * ②就绪后断链（redis 重启/网络闪断/服务端空闲掐链）：ioredis 走
+ * redisReconnectDelayMs 有界退避自动重连；断线窗口内命令先进 ioredis
+ * 离线队列，重连成功后自动补发。旧缺陷=retryStrategy 返回 null，连接
+ * 一死 store 永死，kb 清理队列轮询每秒抛 Connection is closed.。
  * @module @ling2/ling-cache/cache-redis/store
  */
 
@@ -48,6 +52,18 @@ const CONNECT_RETRY_DELAYS_MS = [1_000, 5_000] as const
 
 /** SCAN page size, matching Ling's `findKeysContaining` count. */
 const SCAN_COUNT = 1000
+
+/** 重连退避封顶毫秒。 */
+const RECONNECT_MAX_DELAY_MS = 30_000
+
+/**
+ * 断线重连退避毫秒（第 attempt 次重连，attempt 从 1 计）：首拍 1s，
+ * 逐次翻倍，封顶 30s。裁定 2026-12-11：就绪后断链（redis 重启/网络
+ * 闪断/服务端空闲掐链）必须自动重连自愈，禁止连接一死 store 永死。
+ */
+export function redisReconnectDelayMs(attempt: number): number {
+  return Math.min(1_000 * 2 ** (attempt - 1), RECONNECT_MAX_DELAY_MS)
+}
 
 function isTransientConnectError(error: unknown): boolean {
   return typeof error === 'object' && error !== null
@@ -122,7 +138,9 @@ export class RedisCacheStore implements CacheStore {
       db: this.options.db,
       connectTimeout: this.options.connectTimeoutMs,
       lazyConnect: true,
-      retryStrategy: () => null,
+      // 就绪后断线经有界退避自动重连（见 redisReconnectDelayMs 裁定注）；
+      // close()/disconnect() 属手动断连，ioredis 视为终态不再重连
+      retryStrategy: times => redisReconnectDelayMs(times),
     })
     try {
       await new Promise<void>((resolve, reject) => {
